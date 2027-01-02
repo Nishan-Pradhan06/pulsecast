@@ -38,12 +38,16 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
   StreamSubscription<dynamic>? _statusSub;
 
   // Stream settings
-  bool _is1080p = false; // default 720p for lowest heat/battery
+  bool _is1080p = false;
   int _fps = 60;
   double _bitrateMbps = 8.0;
+  String _codec = 'h264'; // h264 | hevc
+  String _orientation = 'auto'; // auto | landscape | portrait
   bool _gameAudio = true;
   bool _micAudio = true;
   bool _roundBuffer = false;
+  bool _privacyShield = true;
+  bool _thermalGuard = true;
 
   // Live telemetry from native Service
   String _state = 'idle';
@@ -51,6 +55,7 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
   int _droppedFrames = 0;
   bool _clientConnected = false;
   bool _audioMutedWarning = false;
+  bool _thermalWarning = false;
   String _warningMessage = '';
 
   bool get _isActive => _state != 'idle';
@@ -73,6 +78,7 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
         _droppedFrames = (event['droppedFrames'] as num?)?.toInt() ?? 0;
         _clientConnected = event['clientConnected'] as bool? ?? false;
         _audioMutedWarning = event['audioMutedWarning'] as bool? ?? false;
+        _thermalWarning = event['thermalWarning'] as bool? ?? false;
         _warningMessage = event['warningMessage'] as String? ?? '';
       });
     });
@@ -93,9 +99,13 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
         'height': _is1080p ? 1080 : 720,
         'fps': _fps,
         'bitrateBps': (_bitrateMbps * 1000000).round(),
+        'codec': _codec,
+        'orientation': _orientation,
         'gameAudio': _gameAudio,
         'micAudio': _micAudio,
         'roundBuffer': _roundBuffer,
+        'privacyShield': _privacyShield,
+        'thermalGuard': _thermalGuard,
       });
     }
   }
@@ -114,7 +124,7 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('PulseCast USB'),
+        title: const Text('PulseCast Pro'),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 16),
@@ -161,20 +171,27 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: cs.errorContainer,
+                color: _thermalWarning ? cs.tertiaryContainer : cs.errorContainer,
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Row(
                 children: [
                   Icon(
-                    _audioMutedWarning ? Icons.volume_off : Icons.warning_amber_rounded,
-                    color: cs.onErrorContainer,
+                    _thermalWarning
+                        ? Icons.thermostat
+                        : _audioMutedWarning
+                            ? Icons.volume_off
+                            : Icons.warning_amber_rounded,
+                    color: _thermalWarning ? cs.onTertiaryContainer : cs.onErrorContainer,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
                       _warningMessage,
-                      style: TextStyle(color: cs.onErrorContainer, fontSize: 13),
+                      style: TextStyle(
+                        color: _thermalWarning ? cs.onTertiaryContainer : cs.onErrorContainer,
+                        fontSize: 13,
+                      ),
                     ),
                   ),
                 ],
@@ -182,7 +199,7 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
             ),
           ],
           const SizedBox(height: 16),
-          Text('Video (Hardware H.264 CBR)', style: Theme.of(context).textTheme.titleSmall),
+          Text('Video Encoder & Framerate', style: Theme.of(context).textTheme.titleSmall),
           const SizedBox(height: 8),
           Row(
             children: [
@@ -196,18 +213,38 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
                   onSelectionChanged: _isActive ? null : (s) => setState(() => _is1080p = s.first),
                 ),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 10),
               Expanded(
-                child: SegmentedButton<int>(
+                child: SegmentedButton<String>(
                   segments: const [
-                    ButtonSegment(value: 30, label: Text('30 FPS')),
-                    ButtonSegment(value: 60, label: Text('60 FPS')),
+                    ButtonSegment(value: 'h264', label: Text('H.264')),
+                    ButtonSegment(value: 'hevc', label: Text('HEVC')),
                   ],
-                  selected: {_fps},
-                  onSelectionChanged: _isActive ? null : (s) => setState(() => _fps = s.first),
+                  selected: {_codec},
+                  onSelectionChanged: _isActive ? null : (s) => setState(() => _codec = s.first),
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: 10),
+          SegmentedButton<int>(
+            segments: const [
+              ButtonSegment(value: 30, label: Text('30 FPS')),
+              ButtonSegment(value: 60, label: Text('60 FPS')),
+              ButtonSegment(value: 120, label: Text('120 FPS')),
+            ],
+            selected: {_fps},
+            onSelectionChanged: _isActive ? null : (s) => setState(() => _fps = s.first),
+          ),
+          const SizedBox(height: 10),
+          SegmentedButton<String>(
+            segments: const [
+              ButtonSegment(value: 'auto', label: Text('Auto Rotate')),
+              ButtonSegment(value: 'landscape', label: Text('Landscape')),
+              ButtonSegment(value: 'portrait', label: Text('Portrait')),
+            ],
+            selected: {_orientation},
+            onSelectionChanged: _isActive ? null : (s) => setState(() => _orientation = s.first),
           ),
           const SizedBox(height: 12),
           Row(
@@ -242,6 +279,21 @@ class _PulseCastHomePageState extends State<PulseCastHomePage> {
             onChanged: _isActive ? null : (v) => setState(() => _micAudio = v),
           ),
           const Divider(height: 24),
+          Text('Pro Protection & Clips', style: Theme.of(context).textTheme.titleSmall),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Privacy Shield'),
+            subtitle: const Text('Auto-pause stream when screen is locked'),
+            value: _privacyShield,
+            onChanged: _isActive ? null : (v) => setState(() => _privacyShield = v),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Thermal Guard'),
+            subtitle: const Text('Auto step-down bitrate if device gets hot'),
+            value: _thermalGuard,
+            onChanged: _isActive ? null : (v) => setState(() => _thermalGuard = v),
+          ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Last Round Buffer (60s)'),

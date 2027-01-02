@@ -174,9 +174,13 @@ class MainActivity : FlutterActivity() {
                 putExtra(ScreenCastService.EXTRA_HEIGHT, (cfg["height"] as? Number)?.toInt() ?: 720)
                 putExtra(ScreenCastService.EXTRA_FPS, (cfg["fps"] as? Number)?.toInt() ?: 60)
                 putExtra(ScreenCastService.EXTRA_BITRATE, (cfg["bitrateBps"] as? Number)?.toInt() ?: 8_000_000)
+                putExtra(ScreenCastService.EXTRA_CODEC, cfg["codec"] as? String ?: "h264")
+                putExtra(ScreenCastService.EXTRA_ORIENTATION, cfg["orientation"] as? String ?: "auto")
                 putExtra(ScreenCastService.EXTRA_GAME_AUDIO, cfg["gameAudio"] as? Boolean ?: true)
                 putExtra(ScreenCastService.EXTRA_MIC_AUDIO, cfg["micAudio"] as? Boolean ?: true)
                 putExtra(ScreenCastService.EXTRA_ROUND_BUFFER, cfg["roundBuffer"] as? Boolean ?: false)
+                putExtra(ScreenCastService.EXTRA_PRIVACY_SHIELD, cfg["privacyShield"] as? Boolean ?: true)
+                putExtra(ScreenCastService.EXTRA_THERMAL_GUARD, cfg["thermalGuard"] as? Boolean ?: true)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
             pendingMethodResult?.success(true)

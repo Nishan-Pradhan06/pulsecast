@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
 """
 PulseCast Windows 11 Companion Receiver (Elgato Zero-Latency Edition)
-Automatically checks ADB & FFmpeg/FFplay, forwards TCP port 27183 over USB,
-demuxes Video + Game Audio + Mic Audio with zero container buffering.
-
-Modes:
-  --mode zero   (Default) ~20ms glass-to-glass video via FFplay window (use OBS Window Capture)
-                + zero-delay UDP audio feeds for OBS Media Sources.
-  --mode split  3 zero-delay UDP MPEG-TS feeds for OBS Media Sources.
-  --mode mpegts Single combined UDP MPEG-TS feed.
+Supports H.264 & HEVC (auto-detected via Channel 3 META), USB & Wireless ADB,
+and zero-buffer FFplay/OBS output.
 """
 
 import argparse
 import glob
+import json
 import os
 import shutil
 import socket
@@ -24,9 +19,10 @@ import time
 HEADER_FMT = ">Bqi"  # 1-byte channel, 8-byte pts_ns, 4-byte payload_len
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
-CH_H264 = 0
+CH_VIDEO = 0
 CH_GAME_AUDIO = 1
 CH_MIC_AUDIO = 2
+CH_META = 3
 
 FFMPEG_VIDEO_PORT = 27190
 FFMPEG_GAME_PORT = 27191
@@ -75,7 +71,10 @@ def check_dependencies(mode: str) -> bool:
     return True
 
 
-def check_adb_and_forward(adb_port: int) -> tuple[bool, str]:
+def check_adb_and_forward(adb_port: int, wireless_target: str = "") -> tuple[bool, str]:
+    if wireless_target:
+        subprocess.run(["adb", "connect", wireless_target], capture_output=True, text=True, timeout=5)
+
     try:
         res = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=5)
     except Exception as exc:
@@ -83,7 +82,7 @@ def check_adb_and_forward(adb_port: int) -> tuple[bool, str]:
 
     lines = [ln.strip() for ln in res.stdout.splitlines()[1:] if ln.strip()]
     if not lines:
-        return False, "No Android phone detected over USB. Plug in USB cable & enable USB Debugging."
+        return False, "No Android phone detected. Connect USB cable (or pass --wireless IP:PORT)."
 
     for ln in lines:
         parts = ln.split()
@@ -92,10 +91,10 @@ def check_adb_and_forward(adb_port: int) -> tuple[bool, str]:
             if state == "unauthorized":
                 return False, f"Phone ({serial}) is UNAUTHORIZED. Unlock phone and tap 'Allow USB debugging'."
             if state == "offline":
-                return False, f"Phone ({serial}) is OFFLINE. Replug the USB cable."
+                return False, f"Phone ({serial}) is OFFLINE. Replug USB or reconnect wireless ADB."
             if state == "device":
                 fwd = subprocess.run(
-                    ["adb", "forward", f"tcp:{adb_port}", f"tcp:{adb_port}"],
+                    ["adb", "-s", serial, "forward", f"tcp:{adb_port}", f"tcp:{adb_port}"],
                     capture_output=True,
                     text=True,
                     timeout=5,
@@ -129,19 +128,10 @@ def connect_local_input(port: int) -> socket.socket:
     raise RuntimeError(f"Decoder/muxer did not open local input port {port}")
 
 
-def launch_pipeline(mode: str, out_host: str, base_udp_port: int) -> list[subprocess.Popen]:
-    procs: list[subprocess.Popen] = []
-
-    low_latency_mpegts_flags = [
-        "-flush_packets", "1",
-        "-muxdelay", "0",
-        "-muxpreload", "0",
-    ]
-
+def launch_video_proc(mode: str, codec: str, out_host: str, base_udp_port: int) -> subprocess.Popen:
+    fmt = "hevc" if codec == "hevc" else "h264"
     if mode == "zero":
-        # Ultra-low-latency direct render window (~20ms) for OBS Window Capture
-        # -vf setpts=0 forces immediate display on decode (avoids ffplay's 25fps raw-H264 pacing queue)
-        vid_cmd = [
+        cmd = [
             FFPLAY_BIN, "-hide_banner", "-loglevel", "error",
             "-window_title", "PulseCast Live",
             "-fflags", "nobuffer",
@@ -150,45 +140,44 @@ def launch_pipeline(mode: str, out_host: str, base_udp_port: int) -> list[subpro
             "-analyzeduration", "0",
             "-framedrop",
             "-vf", "setpts=0",
-            "-f", "h264",
+            "-f", fmt,
             "-i", f"tcp://127.0.0.1:{FFMPEG_VIDEO_PORT}?listen=1",
         ]
-        procs.append(subprocess.Popen(vid_cmd))
     elif mode == "split":
-        vid_cmd = [
+        cmd = [
             FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
             "-fflags", "nobuffer", "-flags", "low_delay",
             "-probesize", "32", "-analyzeduration", "0",
-            "-f", "h264", "-i", f"tcp://127.0.0.1:{FFMPEG_VIDEO_PORT}?listen=1",
+            "-f", fmt, "-i", f"tcp://127.0.0.1:{FFMPEG_VIDEO_PORT}?listen=1",
             "-c:v", "copy",
-            *low_latency_mpegts_flags,
+            "-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0",
             "-f", "mpegts", f"udp://{out_host}:{base_udp_port}?pkt_size=1316",
         ]
-        procs.append(subprocess.Popen(vid_cmd))
     else:
         cmd = [
             FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
             "-fflags", "nobuffer", "-flags", "low_delay",
             "-probesize", "32", "-analyzeduration", "0",
-            "-f", "h264", "-i", f"tcp://127.0.0.1:{FFMPEG_VIDEO_PORT}?listen=1",
+            "-f", fmt, "-i", f"tcp://127.0.0.1:{FFMPEG_VIDEO_PORT}?listen=1",
             "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", f"tcp://127.0.0.1:{FFMPEG_GAME_PORT}?listen=1",
             "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", f"tcp://127.0.0.1:{FFMPEG_MIC_PORT}?listen=1",
             "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
             "-c:v", "copy",
             "-c:a", "aac", "-b:a", "128k",
-            *low_latency_mpegts_flags,
+            "-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0",
             "-f", "mpegts", f"udp://{out_host}:{base_udp_port}?pkt_size=1316",
         ]
-        procs.append(subprocess.Popen(cmd))
-        return procs
+    return subprocess.Popen(cmd)
 
-    # Zero & Split modes both output independent zero-delay UDP audio tracks
+
+def launch_audio_procs(out_host: str, base_udp_port: int) -> list[subprocess.Popen]:
+    flags = ["-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0"]
     game_cmd = [
         FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
         "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
         "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", f"tcp://127.0.0.1:{FFMPEG_GAME_PORT}?listen=1",
         "-c:a", "aac", "-b:a", "128k",
-        *low_latency_mpegts_flags,
+        *flags,
         "-f", "mpegts", f"udp://{out_host}:{base_udp_port + 1}?pkt_size=1316",
     ]
     mic_cmd = [
@@ -196,36 +185,36 @@ def launch_pipeline(mode: str, out_host: str, base_udp_port: int) -> list[subpro
         "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
         "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", f"tcp://127.0.0.1:{FFMPEG_MIC_PORT}?listen=1",
         "-c:a", "aac", "-b:a", "96k",
-        *low_latency_mpegts_flags,
+        *flags,
         "-f", "mpegts", f"udp://{out_host}:{base_udp_port + 2}?pkt_size=1316",
     ]
-    procs.append(subprocess.Popen(game_cmd))
-    procs.append(subprocess.Popen(mic_cmd))
-    return procs
+    return [subprocess.Popen(game_cmd), subprocess.Popen(mic_cmd)]
 
 
 def print_obs_info(mode: str, udp_port: int) -> None:
-    print("------------------------------------------------------------")
+    print("------------------------------------------------------------", flush=True)
     if mode == "zero":
-        print("OBS Studio Setup (Elgato Zero-Latency Mode):")
-        print("  1. Video      : Add 'Window Capture' -> [PulseCast Live]")
-        print(f"  2. Game Audio : Add 'Media Source'   -> udp://127.0.0.1:{udp_port + 1}")
-        print(f"  3. Phone Mic  : Add 'Media Source'   -> udp://127.0.0.1:{udp_port + 2}")
+        print("OBS Studio Setup (Elgato Zero-Latency Mode):", flush=True)
+        print("  1. Video      : Add 'Window Capture' -> [PulseCast Live]", flush=True)
+        print(f"  2. Game Audio : Add 'Media Source'   -> udp://127.0.0.1:{udp_port + 1}", flush=True)
+        print(f"  3. Phone Mic  : Add 'Media Source'   -> udp://127.0.0.1:{udp_port + 2}", flush=True)
     elif mode == "split":
-        print("OBS Studio Media Source URLs (uncheck 'Local File', Buffer = 0 MB):")
-        print(f"  1. Gameplay Video : udp://127.0.0.1:{udp_port}")
-        print(f"  2. Game Audio     : udp://127.0.0.1:{udp_port + 1}")
-        print(f"  3. Phone Mic      : udp://127.0.0.1:{udp_port + 2}")
+        print("OBS Studio Media Source URLs (uncheck 'Local File', Buffer = 0 MB):", flush=True)
+        print(f"  1. Gameplay Video : udp://127.0.0.1:{udp_port}", flush=True)
+        print(f"  2. Game Audio     : udp://127.0.0.1:{udp_port + 1}", flush=True)
+        print(f"  3. Phone Mic      : udp://127.0.0.1:{udp_port + 2}", flush=True)
     else:
-        print("OBS Studio Media Source URL:")
-        print(f"  1. Combined Feed  : udp://127.0.0.1:{udp_port}")
-    print("------------------------------------------------------------")
+        print("OBS Studio Media Source URL:", flush=True)
+        print(f"  1. Combined Feed  : udp://127.0.0.1:{udp_port}", flush=True)
+    print("------------------------------------------------------------", flush=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="PulseCast Windows 11 OBS Receiver")
     parser.add_argument("--adb-port", type=int, default=27183, help="Local ADB forwarded TCP port")
     parser.add_argument("--udp-port", type=int, default=27184, help="Base UDP output port for OBS Media Source")
+    parser.add_argument("--wireless", type=str, default="", help="Optional Wireless ADB target (e.g. 192.168.1.50:5555)")
+    parser.add_argument("--codec", choices=["auto", "h264", "hevc"], default="auto", help="Video codec (auto reads META)")
     parser.add_argument(
         "--mode",
         choices=["zero", "split", "mpegts"],
@@ -234,17 +223,22 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    print("=== PulseCast Windows 11 Receiver ===")
+    print("=== PulseCast Windows 11 Receiver ===", flush=True)
     if not check_dependencies(args.mode):
         sys.exit(1)
 
     procs: list[subprocess.Popen] = []
-    vid_sock = game_sock = mic_sock = None
-    src = None
+    vid_proc: subprocess.Popen | None = None
+    vid_sock = game_sock = mic_sock = src = None
+    active_codec = "h264" if args.codec == "auto" else args.codec
 
     try:
-        print(f"[INIT] Starting zero-buffer pipeline ({args.mode} mode)...")
-        procs = launch_pipeline(args.mode, "127.0.0.1", args.udp_port)
+        print(f"[INIT] Starting zero-buffer pipeline ({args.mode} mode)...", flush=True)
+        vid_proc = launch_video_proc(args.mode, active_codec, "127.0.0.1", args.udp_port)
+        procs.append(vid_proc)
+        if args.mode != "mpegts":
+            procs.extend(launch_audio_procs("127.0.0.1", args.udp_port))
+
         vid_sock = connect_local_input(FFMPEG_VIDEO_PORT)
         game_sock = connect_local_input(FFMPEG_GAME_PORT)
         mic_sock = connect_local_input(FFMPEG_MIC_PORT)
@@ -252,19 +246,19 @@ def main() -> None:
 
         last_msg = ""
         while True:
-            ok, msg = check_adb_and_forward(args.adb_port)
+            ok, msg = check_adb_and_forward(args.adb_port, args.wireless)
             if not ok:
                 if msg != last_msg:
-                    print(f"[SEARCHING] {msg}")
+                    print(f"[SEARCHING] {msg}", flush=True)
                     last_msg = msg
                 time.sleep(1.5)
                 continue
 
             if msg != last_msg:
-                print(f"[OK] {msg}")
+                print(f"[OK] {msg}", flush=True)
                 last_msg = msg
 
-            print(f"[SEARCHING] Waiting for PulseCast to start on phone (127.0.0.1:{args.adb_port})...")
+            print(f"[SEARCHING] Waiting for PulseCast to start on phone (127.0.0.1:{args.adb_port})...", flush=True)
 
             while True:
                 try:
@@ -278,19 +272,43 @@ def main() -> None:
                         raise ValueError(f"Invalid frame length: {length}")
                     payload = recv_exact(src, length)
 
-                    print("[CONNECTED] Zero-latency stream active!")
-                    if ch_id == CH_H264:
-                        vid_sock.sendall(payload)
-                    elif ch_id == CH_GAME_AUDIO:
-                        game_sock.sendall(payload)
-                    elif ch_id == CH_MIC_AUDIO:
-                        mic_sock.sendall(payload)
-
+                    print("[CONNECTED] Zero-latency stream active!", flush=True)
                     bytes_rx = HEADER_SIZE + length
-                    v_pkts = 1 if ch_id == CH_H264 else 0
-                    g_pkts = 1 if ch_id == CH_GAME_AUDIO else 0
-                    m_pkts = 1 if ch_id == CH_MIC_AUDIO else 0
+                    v_pkts = g_pkts = m_pkts = 0
                     last_log = time.monotonic()
+
+                    def handle_packet(cid: int, data: bytes) -> None:
+                        nonlocal active_codec, vid_proc, vid_sock, v_pkts, g_pkts, m_pkts
+                        if cid == CH_META:
+                            try:
+                                meta = json.loads(data.decode("utf-8"))
+                                new_codec = meta.get("codec", "h264")
+                                w = meta.get("w", "?")
+                                h = meta.get("h", "?")
+                                fps_m = meta.get("fps", "?")
+                                print(f"\n[META] {w}x{h} @ {fps_m}fps ({new_codec.upper()})", flush=True)
+                                if args.codec == "auto" and new_codec != active_codec:
+                                    active_codec = new_codec
+                                    if vid_sock:
+                                        vid_sock.close()
+                                    if vid_proc:
+                                        vid_proc.terminate()
+                                    vid_proc = launch_video_proc(args.mode, active_codec, "127.0.0.1", args.udp_port)
+                                    procs.append(vid_proc)
+                                    vid_sock = connect_local_input(FFMPEG_VIDEO_PORT)
+                            except Exception:
+                                pass
+                        elif cid == CH_VIDEO and vid_sock:
+                            vid_sock.sendall(data)
+                            v_pkts += 1
+                        elif cid == CH_GAME_AUDIO and game_sock:
+                            game_sock.sendall(data)
+                            g_pkts += 1
+                        elif cid == CH_MIC_AUDIO and mic_sock:
+                            mic_sock.sendall(data)
+                            m_pkts += 1
+
+                    handle_packet(ch_id, payload)
 
                     while True:
                         hdr = recv_exact(src, HEADER_SIZE)
@@ -300,15 +318,7 @@ def main() -> None:
                         payload = recv_exact(src, length)
 
                         bytes_rx += HEADER_SIZE + length
-                        if ch_id == CH_H264:
-                            vid_sock.sendall(payload)
-                            v_pkts += 1
-                        elif ch_id == CH_GAME_AUDIO:
-                            game_sock.sendall(payload)
-                            g_pkts += 1
-                        elif ch_id == CH_MIC_AUDIO:
-                            mic_sock.sendall(payload)
-                            m_pkts += 1
+                        handle_packet(ch_id, payload)
 
                         now = time.monotonic()
                         if now - last_log >= 2.0:
@@ -331,17 +341,17 @@ def main() -> None:
                         except OSError:
                             pass
                         src = None
-                    adb_ok, adb_msg = check_adb_and_forward(args.adb_port)
+                    adb_ok, adb_msg = check_adb_and_forward(args.adb_port, args.wireless)
                     if not adb_ok:
-                        print(f"\n[DISCONNECTED] {adb_msg}")
+                        print(f"\n[DISCONNECTED] {adb_msg}", flush=True)
                         last_msg = adb_msg
                         break
                     time.sleep(1.0)
 
     except KeyboardInterrupt:
-        print("\n[PulseCast] Stopped by user.")
+        print("\n[PulseCast] Stopped by user.", flush=True)
     except Exception as exc:
-        print(f"\n[ERROR] Unexpected failure: {exc}")
+        print(f"\n[ERROR] Unexpected failure: {exc}", flush=True)
     finally:
         for s in (src, vid_sock, game_sock, mic_sock):
             if s:
